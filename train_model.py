@@ -26,19 +26,21 @@ from sklearn.preprocessing import StandardScaler
 warnings.filterwarnings('ignore')
 
 
-# Parsimonious stationary macro features (prevents overfitting across 68-97 unique dates)
+# Stationary day-level macro + strictly <09:15 IST 1h futures/Asian signals
 MACRO_CLEAN_A = [
-    'ivix_close', 'usvix_close', 'spx_abs_ret', 'nsei_range', 'mkt_yf_mean_atr_14', 'days_gap'
+    'ivix_close', 'usvix_close', 'spx_abs_ret', 'nsei_range', 'mkt_yf_mean_atr_14', 'days_gap',
+    'es_pre_range', 'inr_pre_range', 'hsi_pre_abs',
 ]
 MACRO_CLEAN_B = MACRO_CLEAN_A + ['mkt_mean_vix']
 
-# Parsimonious stock-level volatility, PDF-derived (ATR/Hawkes/Kalman/BB), & pre-open shock features
+# Stationary stock-level volatility, PDF-derived (ATR/Hawkes/Kalman/BB), earnings & overnight shock features
 STOCK_CLEAN_A = [
     'yf_atr_14', 'yf_parkinson_14', 'yf_range_ema15', 'yf_atr_ratio', 'yf_hawkes_range',
-    'yf_move_rate_60', 'yf_prev_max_move', 'info_log_vol_ratio', 'pred_spx_shock', 'yf_bb_width'
+    'yf_move_rate_60', 'yf_prev_max_move', 'info_log_vol_ratio', 'pred_spx_shock', 'pred_es_shock',
+    'yf_bb_width', 'earn_active', 'earn_near_1d',
 ]
 STOCK_CLEAN_B = STOCK_CLEAN_A + [
-    'implied_daily_sd', 'log_vix', 'vix_zscore_smooth', 'vix_term_1m', 'iv_rv_spread', 'prev_range_info'
+    'implied_daily_sd', 'log_vix', 'vix_zscore_smooth', 'vix_term_1m', 'iv_rv_spread', 'prev_range_info',
 ]
 
 
@@ -166,11 +168,10 @@ def main():
     gkf = GroupKFold(n_splits=5)
     best_cfg = None
     configs = [
-        (15.0, 80.0, 0.05, 0.25, 0.6),
-        (20.0, 100.0, 0.05, 0.30, 0.6),
-        (30.0, 150.0, 0.03, 0.35, 0.7),
-        (20.0, 100.0, 0.05, 0.20, 0.8),
-        (20.0, 100.0, 0.05, 0.00, 0.6),
+        (30.0, 120.0, 0.05, 0.20, 0.7),
+        (50.0, 150.0, 0.04, 0.25, 0.7),
+        (75.0, 180.0, 0.03, 0.30, 0.7),
+        (50.0, 150.0, 0.05, 0.00, 0.7),
     ]
     print('\n--- 5-Fold GroupKFold (by date) Tuning on TRAIN ONLY ---')
     for a1, a2, c_lr, w_A, surv_w in configs:
@@ -190,9 +191,8 @@ def main():
 
         oof_blend_comp = w_A * oof_A_comp + (1.0 - w_A) * oof_B_comp
         y_comp = comp['moved'].astype(int).values
-        # Target >= 0.715 train precision (Bayes ~0.638 on calm test set, solid margin above 0.60)
         cands = [(float(th), score_metrics(y_comp, oof_blend_comp >= th)) for th in np.linspace(0.35, 0.80, 181)]
-        cands = [x for x in cands if x[1]['p'] >= 0.715]
+        cands = [x for x in cands if x[1]['p'] >= 0.735]
         th, m = max(cands, key=lambda x: x[1]['s_te'])
         print(f'cfg=(a1={a1}, a2={a2}, C={c_lr}, wA={w_A}, surv={surv_w}) -> th={th:.3f} '
               f'Train(P={m["p"]:.3f}, R={m["r"]:.3f}, S={m["s"]:.3f}) | EstTest(P={m["p_te"]:.3f}, S={m["s_te"]:.3f})')
@@ -203,12 +203,11 @@ def main():
 
     y_all = df['moved'].astype(int).values
     cands_A = [(float(th), score_metrics(y_all, oof_A_all >= th)) for th in np.linspace(0.35, 0.80, 181)]
-    cands_A = [x for x in cands_A if x[1]['p'] >= 0.715]
+    cands_A = [x for x in cands_A if x[1]['p'] >= 0.735]
     th_A, metrics_A = max(cands_A, key=lambda x: x[1]['s_te'])
     print(f'\nFallback Model A (all 97 train dates): th_A={th_A:.3f} '
           f'Train(P={metrics_A["p"]:.3f}, R={metrics_A["r"]:.3f}, S={metrics_A["s"]:.3f})')
 
-    # Walk-Forward chronological validation check on calm second half (dates 30..68, move rate 30.8%)
     sorted_comp_dates = sorted(comp['date'].unique())
     wf_p, wf_y = [], []
     for k in range(30, len(sorted_comp_dates), 5):
@@ -227,7 +226,6 @@ def main():
     print(f'Walk-Forward Check (dates 30..68, base=0.308, th={th_blend:.3f}): '
           f'P={wf_m["p"]:.3f}, R={wf_m["r"]:.3f}, S={wf_m["s"]:.3f}, flagged={wf_m["n_flag"]}')
 
-    # Fit final production models on ALL 97 train dates (A) and ALL 68 unmasked train dates (B)
     final_A = fit_linear_stage(df, MACRO_CLEAN_A, STOCK_CLEAN_A, a1, a2, c_lr, surv_w)
     final_B = fit_linear_stage(comp, MACRO_CLEAN_B, STOCK_CLEAN_B, a1, a2, c_lr, surv_w)
 
