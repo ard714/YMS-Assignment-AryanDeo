@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-open Nifty-50 >2% move predictor using pure standard library + model_weights.json.
+"""Pre-open Nifty-50 >2% move predictor using the 10-fold unified survival ensemble.
 
 Interface:
   python predict.py --date YYYYMMDD --historical-info DIR --user-historical-info FILE --out-dir DIR
@@ -42,41 +42,12 @@ def dot_linear(values: list, params: dict) -> float:
     return acc
 
 
-def score_model(model_params: dict, row_feats_list: list[dict]) -> list[float]:
-    """Run Stage-1 regime + Stage-2 LogNormal survival & logistic blend for all stocks on one date."""
-    macro_cols = model_params['macro_cols']
-    s2_cols = model_params['s2_cols']
-    sigma = model_params['sigma']
-    surv_w = model_params['surv_w']
-
-    # Stage 1: Day-level macro features (identical across all 50 rows, take first row)
-    f0 = row_feats_list[0]
-    m_vals = [f0.get(c) for c in macro_cols]
-    day_regime = dot_linear(m_vals, model_params['s1'])
-
-    probs = []
-    for f in row_feats_list:
-        f_local = dict(f)
-        f_local['day_regime'] = day_regime
-        if 'implied_daily_sd' in s2_cols:
-            iv = f_local.get('implied_daily_sd')
-            f_local['inter_regime'] = (iv * day_regime) if iv is not None else None
-        else:
-            atr = f_local.get('yf_atr_14')
-            f_local['inter_regime'] = (atr * day_regime) if atr is not None else None
-
-        s2_vals = [f_local.get(c) for c in s2_cols]
-        mu = dot_linear(s2_vals, model_params['s2_reg'])
-        p_surv = 1.0 - norm_cdf((math.log(2.0) - mu) / sigma)
-        p_clf = sigmoid(dot_linear(s2_vals, model_params['s2_clf']))
-        probs.append(surv_w * p_surv + (1.0 - surv_w) * p_clf)
-    return probs
-
-
 def build_features(today_rows: list[dict], user_by_name: dict[str, dict]) -> list[dict]:
     """Assemble strictly pre-open features matching train_model.py."""
     feats = []
-    log_vix_vals = []
+    log_eff_vals = []
+    eff_vals = []
+
     for r in today_rows:
         name = r['name'].strip()
         u = user_by_name.get(name, {})
@@ -91,31 +62,97 @@ def build_features(today_rows: list[dict], user_by_name: dict[str, dict]) -> lis
         pvol = num(r.get('pvolume'))
         mddv = num(r.get('mddv_20'))
         vix = num(r.get('vix'))
-        vix_1m = num(r.get('vix_1m'))
         vzs = num(r.get('vix_zscore_smooth'))
+        fo_iv = f.get('fo_atm_iv')
 
+        eff_vix = vix if vix is not None else fo_iv
+        f['eff_vix'] = eff_vix
+        f['daily_sd'] = (eff_vix / 100.0 / math.sqrt(252.0)) if eff_vix is not None else None
+        f['log_eff_vix'] = math.log1p(max(0.0, eff_vix)) if eff_vix is not None else None
+        atr14 = f.get('yf_atr_14')
+        f['iv_rv_spread'] = (f['daily_sd'] - atr14) if (f['daily_sd'] is not None and atr14 is not None) else None
         f['info_log_vol_ratio'] = math.log1p(max(0.0, pvol / mddv)) if (pvol is not None and mddv and mddv > 0) else None
         if phi is not None and plo is not None and pclose and pclose > 0:
             f['prev_range_info'] = (phi - plo) / pclose
         else:
             f['prev_range_info'] = f.get('yf_prev_range')
-
-        f['implied_daily_sd'] = (vix / 100.0 / math.sqrt(252.0)) if vix is not None else None
-        f['log_vix'] = math.log1p(max(0.0, vix)) if vix is not None else None
-        f['vix_zscore_smooth'] = vzs
-        f['vix_term_1m'] = (vix / vix_1m) if (vix is not None and vix_1m and vix_1m > 0) else None
-        atr14 = f.get('yf_atr_14')
-        f['iv_rv_spread'] = (f['implied_daily_sd'] - atr14) if (f['implied_daily_sd'] is not None and atr14 is not None) else None
-        f['_has_vix'] = vix is not None
+        f['_vzs'] = vzs
         f['_name'] = name
-        if f['log_vix'] is not None:
-            log_vix_vals.append(f['log_vix'])
+
+        if eff_vix is not None:
+            eff_vals.append(eff_vix)
+        if f['log_eff_vix'] is not None:
+            log_eff_vals.append(f['log_eff_vix'])
         feats.append(f)
 
-    mkt_mean_vix = (sum(log_vix_vals) / len(log_vix_vals)) if log_vix_vals else None
+    mkt_mean_eff_vix = (sum(log_eff_vals) / len(log_eff_vals)) if log_eff_vals else None
+    cs_mean = (sum(eff_vals) / len(eff_vals)) if eff_vals else None
+    if len(eff_vals) > 1 and cs_mean is not None:
+        cs_std = math.sqrt(sum((x - cs_mean) ** 2 for x in eff_vals) / (len(eff_vals) - 1))
+    else:
+        cs_std = None
+
     for f in feats:
-        f['mkt_mean_vix'] = mkt_mean_vix
+        f['mkt_mean_eff_vix'] = mkt_mean_eff_vix
+        vzs = f['_vzs']
+        eff_vix = f['eff_vix']
+        if vzs is not None:
+            f['vix_zscore_eff'] = vzs
+        elif eff_vix is not None and cs_mean is not None and cs_std and cs_std > 0:
+            f['vix_zscore_eff'] = (eff_vix - cs_mean) / cs_std
+        else:
+            f['vix_zscore_eff'] = None
     return feats
+
+
+def predict_ensemble(weights: dict, feats: list[dict]) -> list[float]:
+    cfg = weights['config']
+    macro_cols = cfg['macro_cols']
+    stock_cols = cfg['stock_cols']
+    s2_cols = cfg['s2_cols']
+    bw = cfg['blend_weights']
+    w1, w2, w3, w4 = bw['ridge_surv'], bw['lgb_surv'], bw['lgb_clf'], bw['lr']
+
+    use_lgb = (w2 > 0) or (w3 > 0)
+    if use_lgb:
+        import lightgbm as lgb
+        import numpy as np
+
+    f0 = feats[0]
+    m_vals = [f0.get(c) for c in macro_cols]
+    n_rows = len(feats)
+    n_folds = len(weights['folds'])
+    accum = [0.0] * n_rows
+
+    for fold in weights['folds']:
+        day_regime = dot_linear(m_vals, fold['s1'])
+        s2_matrix = []
+        for f in feats:
+            f_local = dict(f)
+            f_local['day_regime'] = day_regime
+            dsd = f_local.get('daily_sd')
+            f_local['inter_regime'] = (dsd * day_regime) if dsd is not None else None
+            s2_matrix.append([f_local.get(c) for c in s2_cols])
+
+        if use_lgb:
+            x_np = np.array([[np.nan if v is None else float(v) for v in row] for row in s2_matrix], dtype=float)
+            p_lsurv = [
+                1.0 - norm_cdf((math.log(2.0) - float(mu)) / fold['sig_lgb'])
+                for mu in lgb.Booster(model_str=fold['lgb_reg_str']).predict(x_np)
+            ] if w2 > 0 else [0.0] * n_rows
+            p_lclf = [
+                float(p) for p in lgb.Booster(model_str=fold['lgb_clf_str']).predict(x_np)
+            ] if w3 > 0 else [0.0] * n_rows
+        else:
+            p_lsurv = [0.0] * n_rows
+            p_lclf = [0.0] * n_rows
+
+        for idx, s2_vals in enumerate(s2_matrix):
+            p_r = 1.0 - norm_cdf((math.log(2.0) - dot_linear(s2_vals, fold['s2_ridge'])) / fold['sig_ridge']) if w1 > 0 else 0.0
+            p_lr = sigmoid(dot_linear(s2_vals, fold['s2_lr'])) if w4 > 0 else 0.0
+            accum[idx] += w1 * p_r + w2 * p_lsurv[idx] + w3 * p_lclf[idx] + w4 * p_lr
+
+    return [a / n_folds for a in accum]
 
 
 def main():
@@ -142,25 +179,10 @@ def main():
                     user_by_name[r['name'].strip()] = r
 
     feats = build_features(today_rows, user_by_name)
-    probs_A = score_model(weights['model_A'], feats)
-    has_vix = any(f['_has_vix'] for f in feats)
+    probs = predict_ensemble(weights, feats)
+    th = weights['config']['threshold']
 
-    cfg = weights['config']
-    if has_vix:
-        probs_B = score_model(weights['model_B'], feats)
-        wA, wB = cfg['weight_A'], cfg['weight_B']
-        th_blend = cfg['threshold_blend']
-        th_A = cfg['threshold_A_only']
-        out_rows = []
-        for f, pA, pB in zip(feats, probs_A, probs_B):
-            if f['_has_vix']:
-                pred = (wA * pA + wB * pB) >= th_blend
-            else:
-                pred = pA >= th_A
-            out_rows.append({'name': f['_name'], 'prediction': bool(pred)})
-    else:
-        th_A = cfg['threshold_A_only']
-        out_rows = [{'name': f['_name'], 'prediction': bool(pA >= th_A)} for f, pA in zip(feats, probs_A)]
+    out_rows = [{'name': f['_name'], 'prediction': bool(p >= th)} for f, p in zip(feats, probs)]
 
     os.makedirs(a.out_dir, exist_ok=True)
     out_path = os.path.join(a.out_dir, a.date + '.predictions.csv')
